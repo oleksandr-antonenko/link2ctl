@@ -1,0 +1,7 @@
+{
+  "uuid": "link2ctl@oleksandr-antonenko.github.io",
+  "name": "link2ctl",
+  "description": "Top bar menu for the Insta360 Link 2 webcam: DeskView, AI tracking and whiteboard modes, exposure, white balance, zoom, pan/tilt, live preview and per-workplace settings. Needs the link2ctl CLI.",
+  "shell-version": ["51"],
+  "url": "https://github.com/oleksandr-antonenko/link2ctl"
+}

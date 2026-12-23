@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Small live preview window for the Insta360 Link 2 (used while setting up position/exposure)."""
+import os, signal, sys
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Gst', '1.0')
+gi.require_version('Gdk', '4.0')
+from gi.repository import Gdk, GLib, Gst, Gtk
+
+W, H = 640, 360
+RU = any(os.environ.get(v, '').startswith('ru') for v in ('LC_ALL', 'LC_MESSAGES', 'LANG'))
+T = {
+    'title': ('Insta360 Link 2 — preview', 'Insta360 Link 2 — предпросмотр'),
+    'starting': ('Starting camera…', 'Запуск камеры…'),
+    'missing': ('Camera not found', 'Камера не найдена'),
+    'busy': ('The camera is used by another application', 'Камера занята другим приложением'),
+    'error': ('Error: {}', 'Ошибка: {}'),
+}
+
+
+def _(key):
+    return T[key][1 if RU else 0]
+
+
+def find_device():
+    import glob
+    for path in sorted(glob.glob('/sys/class/video4linux/video*'), key=lambda p: int(p.rsplit('video', 1)[1])):
+        try:
+            if 'Insta360 Link' in open(f'{path}/name').read() and open(f'{path}/index').read().strip() == '0':
+                return '/dev/' + os.path.basename(path)
+        except OSError:
+            pass
+    return None
+
+
+class Preview(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='local.link2.preview')
+        self.pipeline = None
+
+    def do_activate(self):
+        if self.get_windows():
+            self.get_windows()[0].present()
+            return
+        win = Gtk.ApplicationWindow(application=self, title=_('title'))
+        win.set_default_size(W, H)
+        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN)
+        self.status = Gtk.Label(label=_('starting'))
+        stack = Gtk.Overlay(child=self.picture)
+        stack.add_overlay(self.status)
+        win.set_child(stack)
+        win.connect('close-request', lambda *_: self.stop() or False)
+        win.present()
+        self.start()
+
+    def start(self):
+        dev = find_device()
+        if not dev:
+            self.status.set_label(_('missing'))
+            return
+        self.pipeline = Gst.parse_launch(
+            f'v4l2src device={dev} ! image/jpeg,width=1280,height=720 ! jpegdec ! videoconvert ! videoscale '
+            f'! video/x-raw,format=RGB,width={W},height={H} ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false')
+        self.pipeline.get_by_name('sink').connect('new-sample', self.on_sample)
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect('message::error', self.on_error)
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def on_sample(self, sink):
+        sample = sink.emit('pull-sample')
+        buf = sample.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if ok:
+            data = GLib.Bytes.new(info.data)
+            buf.unmap(info)
+            GLib.idle_add(self.show, data)
+        return Gst.FlowReturn.OK
+
+    def show(self, data):
+        self.frames = getattr(self, 'frames', 0) + 1
+        if os.environ.get('LINK2_DEBUG') and self.frames % 30 == 0:
+            print('frames', self.frames, flush=True)
+        self.status.set_visible(False)
+        self.picture.set_paintable(Gdk.MemoryTexture.new(W, H, Gdk.MemoryFormat.R8G8B8, data, W * 3))
+        return False
+
+    def on_error(self, _bus, msg):
+        err, _ = msg.parse_error()
+        busy = 'busy' in str(err).lower()
+        self.status.set_label(_('busy') if busy else _('error').format(err.message))
+        self.status.set_visible(True)
+        self.stop()
+
+    def stop(self):
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+
+
+if __name__ == '__main__':
+    Gst.init(None)
+    app = Preview()
+    try:
+        from gi.repository import GLibUnix
+        add_signal = GLibUnix.signal_add
+    except ImportError:
+        add_signal = GLib.unix_signal_add
+    add_signal(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: app.stop() or app.quit() or False)
+    sys.exit(app.run(sys.argv[:1]))

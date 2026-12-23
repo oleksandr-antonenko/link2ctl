@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Insta360 Link 2 control: modes (DeskView etc.), exposure, zoom, pan/tilt, workplaces.
+
+A workplace ("home", "office") keeps its own settings for every mode: pan/tilt/zoom, exposure,
+white balance and tracking framing. Switching the mode applies that mode's settings of the
+active workplace.
+
+  link2ctl state                    JSON with everything the panel menu needs
+  link2ctl set brightness=60 zoom=150 pan=10 tilt=-20 wb=auto|5000   (pan/tilt in degrees, wb in K)
+  link2ctl move DX DY               relative pan/tilt in degrees
+  link2ctl mode normal|tracking|deskview|whiteboard|overhead
+  link2ctl framing head|half|full   AI tracking framing
+  link2ctl remember                 save current settings for the current mode in the active workplace
+  link2ctl forget                   drop them
+  link2ctl place use|new|delete NAME   workplaces (new = empty, becomes active)
+  link2ctl place rename OLD NEW
+  link2ctl center                   gimbal reset
+  link2ctl lang ru|en|auto          menu language (the panel menu picks it up on the next enable)
+"""
+import ctypes, fcntl, glob, json, os, subprocess, sys, time
+
+CONF = os.path.expanduser('~/.config/link2ctl/state.json')
+MODES = {  # XU unit 9 selector 2: byte0 mode, byte1 flag
+    'normal': (0x00, 0x00), 'tracking': (0x01, 0x00), 'whiteboard': (0x04, 0x01),
+    'overhead': (0x05, 0x03), 'deskview': (0x06, 0x10),
+}
+FRAMING = {'head': 1, 'half': 2, 'full': 3}  # XU 9 selector 19
+DEG = 3600  # pan/tilt units per degree
+
+
+# DeskView only flips the picture 180 degrees; the gimbal has to look down at the desk itself.
+DEFAULT_POS = {'deskview': {'pan': 0, 'tilt': -55 * DEG, 'zoom': 100}}
+
+
+class Q(ctypes.Structure):
+    _fields_ = [('unit', ctypes.c_uint8), ('selector', ctypes.c_uint8), ('query', ctypes.c_uint8),
+                ('size', ctypes.c_uint16), ('data', ctypes.c_void_p)]
+
+
+UVCIOC_CTRL_QUERY = (3 << 30) | (ctypes.sizeof(Q) << 16) | (ord('u') << 8) | 0x21
+SET_CUR, GET_CUR, GET_LEN = 0x01, 0x81, 0x85
+
+
+def xu(fd, sel, q, size, payload=b'', unit=9):
+    buf = (ctypes.c_uint8 * size)(*payload)
+    fcntl.ioctl(fd, UVCIOC_CTRL_QUERY, Q(unit, sel, q, size, ctypes.addressof(buf)))
+    return bytes(buf)
+
+
+def xu_len(fd, sel):
+    return int.from_bytes(xu(fd, sel, GET_LEN, 2), 'little')
+
+
+def xu_get(fd, sel):
+    return xu(fd, sel, GET_CUR, xu_len(fd, sel))
+
+
+def xu_set(fd, sel, data):
+    n = xu_len(fd, sel)
+    xu(fd, sel, SET_CUR, n, bytes(data).ljust(n, b'\0'))
+
+
+def find_device():
+    for path in sorted(glob.glob('/sys/class/video4linux/video*'), key=lambda p: int(p.rsplit('video', 1)[1])):
+        try:
+            name = open(f'{path}/name').read()
+            index = open(f'{path}/index').read().strip()
+        except OSError:
+            continue
+        if 'Insta360 Link' in name and index == '0':
+            return '/dev/' + os.path.basename(path)
+    return None
+
+
+def load_conf():
+    try:
+        return json.load(open(CONF))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_conf(c):
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    tmp = CONF + '.tmp'
+    json.dump(c, open(tmp, 'w'), indent=1)
+    os.replace(tmp, CONF)
+
+
+def v4l2(dev, *args):
+    return subprocess.run(['v4l2-ctl', '-d', dev, *args], capture_output=True, text=True, check=True).stdout
+
+
+def controls(dev):
+    out = {}
+    for line in v4l2(dev, '-l').splitlines():
+        parts = line.split()
+        if len(parts) < 3 or not parts[1].startswith('0x'):
+            continue
+        kv = dict(p.split('=', 1) for p in parts if '=' in p)
+        if 'value' in kv:
+            out[parts[0]] = {k: int(kv.get(k, d)) for k, d in (('min', 0), ('max', 1), ('step', 1), ('default', 0), ('value', 0))}
+    return out
+
+
+def set_controls(dev, **vals):
+    if vals:
+        v4l2(dev, '-c', ','.join(f'{k}={int(v)}' for k, v in vals.items()))
+
+
+def clamp(c, name, v):
+    r = c[name]
+    v = max(r['min'], min(r['max'], int(v)))
+    return v - (v - r['min']) % r['step']
+
+
+def usb_session(dev):
+    # bus+devnum change on every replug, when the camera itself is back in normal mode
+    usb = os.path.realpath(f'/sys/class/video4linux/{os.path.basename(dev)}/device/..')
+    try:
+        return f"{open(f'{usb}/busnum').read().strip()}-{open(f'{usb}/devnum').read().strip()}"
+    except OSError:
+        return None
+
+
+def current_mode(dev, conf):
+    # The camera's mode register does not read back reliably (06 10, ff 10, 00 10 for one mode),
+    # so the mode we last set is kept in the config for this USB session.
+    m = conf.get('mode', {})
+    return m.get('name', 'normal') if m.get('session') == usb_session(dev) else 'normal'
+
+
+def snapshot(fd, c):
+    return {
+        'pos': {'pan': c['pan_absolute']['value'], 'tilt': c['tilt_absolute']['value'],
+                'zoom': c['zoom_absolute']['value']},
+        'brightness': c['brightness']['value'],
+        'wb': 'auto' if c['white_balance_automatic']['value'] else c['white_balance_temperature']['value'],
+        'framing': xu_get(fd, 19)[0],
+    }
+
+
+def apply_settings(dev, fd, c, st):
+    set_controls(dev, brightness=st['brightness'])
+    set_wb(dev, c, st['wb'])
+    xu_set(fd, 19, [st['framing']])
+    apply_position(dev, c, st['pos'])
+
+
+def place_settings(conf, mode):
+    return conf['places'].get(conf.get('place'), {}).get(mode)
+
+
+def switch_mode(dev, fd, conf, c, name):
+    if current_mode(dev, conf) != 'normal' and name != 'normal':
+        xu_set(fd, 2, MODES['normal'])
+        time.sleep(0.5)
+    xu_set(fd, 2, MODES[name])
+    conf['mode'] = {'name': name, 'session': usb_session(dev)}
+    save_conf(conf)
+    st = place_settings(conf, name)
+    pos = DEFAULT_POS.get(name)
+    if st or pos or name == 'normal':
+        time.sleep(1)
+    if st:
+        apply_settings(dev, fd, c, st)
+    elif pos:
+        apply_position(dev, c, pos)
+    elif name == 'normal':  # leaving a mode does not bring the gimbal back by itself
+        xu_set(fd, 14, [1])
+        set_controls(dev, pan_absolute=0, tilt_absolute=0)
+
+
+def set_wb(dev, c, v):
+    if v == 'auto':
+        set_controls(dev, white_balance_automatic=1)
+    else:
+        set_controls(dev, white_balance_automatic=0)
+        set_controls(dev, white_balance_temperature=clamp(c, 'white_balance_temperature', float(v)))
+
+
+def apply_position(dev, c, pos):
+    set_controls(dev, pan_absolute=clamp(c, 'pan_absolute', pos['pan']),
+                 tilt_absolute=clamp(c, 'tilt_absolute', pos['tilt']))
+    set_controls(dev, zoom_absolute=clamp(c, 'zoom_absolute', pos['zoom']))
+
+
+def is_ru(conf):
+    lang = conf.get('language')
+    if lang in ('ru', 'en'):
+        return lang == 'ru'
+    return any(os.environ.get(v, '').startswith('ru') for v in ('LC_ALL', 'LC_MESSAGES', 'LANG'))
+
+
+def ensure_place(conf):
+    if conf.get('place') not in conf['places']:
+        conf['place'] = next(iter(conf['places']), 'Основное' if is_ru(conf) else 'Default')
+        conf['places'].setdefault(conf['place'], {})
+        save_conf(conf)
+    return conf['places'][conf['place']]
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0
+    dev = find_device()
+    if not dev:
+        if argv[0] == 'state':
+            print(json.dumps({'present': False}))
+            return 0
+        print('Insta360 Link not found', file=sys.stderr)
+        return 1
+    fd = os.open(dev, os.O_RDWR)
+    conf = load_conf()
+    conf.pop('positions', None)
+    conf.pop('presets', None)
+    conf.setdefault('places', {})
+    cmd, args = argv[0], argv[1:]
+    c = controls(dev)
+
+    if cmd == 'state':
+        place = ensure_place(conf)
+        print(json.dumps({
+            'present': True, 'device': dev, 'mode': current_mode(dev, conf),
+            'framing': {v: k for k, v in FRAMING.items()}.get(xu_get(fd, 19)[0], 'half'),
+            'place': conf['place'], 'places': list(conf['places']), 'saved_modes': sorted(place),
+            'wb_auto': bool(c['white_balance_automatic']['value']),
+            'controls': {k: c[k] for k in ('brightness', 'zoom_absolute', 'pan_absolute', 'tilt_absolute',
+                                           'white_balance_temperature') if k in c},
+        }))
+    elif cmd == 'set':
+        vals = {}
+        names = {'pan': 'pan_absolute', 'tilt': 'tilt_absolute', 'zoom': 'zoom_absolute'}
+        for a in args:
+            k, v = a.split('=', 1)
+            if k == 'wb':
+                set_wb(dev, c, v)
+                continue
+            name = names.get(k, k)
+            v = float(v) * DEG if k in ('pan', 'tilt') else float(v)
+            vals[name] = clamp(c, name, v)
+        pt = {k: vals.pop(k) for k in ('pan_absolute', 'tilt_absolute') if k in vals}
+        if pt:  # Link 2 wants pan and tilt in one call
+            pt.setdefault('pan_absolute', c['pan_absolute']['value'])
+            pt.setdefault('tilt_absolute', c['tilt_absolute']['value'])
+            set_controls(dev, **pt)
+        set_controls(dev, **vals)
+    elif cmd == 'move':
+        dx, dy = (float(a) for a in args)
+        set_controls(dev, pan_absolute=clamp(c, 'pan_absolute', c['pan_absolute']['value'] + dx * DEG),
+                     tilt_absolute=clamp(c, 'tilt_absolute', c['tilt_absolute']['value'] + dy * DEG))
+    elif cmd == 'mode':
+        ensure_place(conf)
+        switch_mode(dev, fd, conf, c, args[0])
+    elif cmd == 'framing':
+        xu_set(fd, 19, [FRAMING[args[0]]])
+    elif cmd == 'remember':
+        mode = current_mode(dev, conf)
+        ensure_place(conf)[mode] = snapshot(fd, c)
+        save_conf(conf)
+        print(conf['place'])
+    elif cmd == 'forget':
+        ensure_place(conf).pop(current_mode(dev, conf), None)
+        save_conf(conf)
+    elif cmd == 'place':
+        action, name = args[0], ' '.join(args[1:]).strip()
+        if action == 'new':
+            if not name:
+                n = 1
+                fmt = 'Место {}' if is_ru(conf) else 'Place {}'
+                while fmt.format(n) in conf['places']:
+                    n += 1
+                name = fmt.format(n)
+            conf['places'].setdefault(name, {})
+            conf['place'] = name
+            print(name)
+        elif action == 'use':
+            if name not in conf['places']:
+                print(f'no workplace {name!r}', file=sys.stderr)
+                return 1
+            conf['place'] = name
+            st = place_settings(conf, current_mode(dev, conf))
+            if st:
+                apply_settings(dev, fd, c, st)
+        elif action == 'delete':
+            conf['places'].pop(name, None)
+            ensure_place(conf)
+        elif action == 'rename':
+            old, new = args[1], ' '.join(args[2:]).strip()
+            conf['places'] = {(new if k == old else k): v for k, v in conf['places'].items()}
+            if conf.get('place') == old:
+                conf['place'] = new
+        save_conf(conf)
+    elif cmd == 'lang':
+        if args[0] == 'auto':
+            conf.pop('language', None)
+        else:
+            conf['language'] = args[0]
+        save_conf(conf)
+    elif cmd == 'center':
+        if current_mode(dev, conf) in ('deskview', 'whiteboard', 'overhead'):
+            xu_set(fd, 2, MODES['normal'])
+            conf['mode'] = {'name': 'normal', 'session': usb_session(dev)}
+            save_conf(conf)
+        xu_set(fd, 14, [1])
+        set_controls(dev, pan_absolute=0, tilt_absolute=0)
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
